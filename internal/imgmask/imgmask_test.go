@@ -112,11 +112,15 @@ func filled(m image.Image, r image.Rectangle) bool {
 }
 
 // paintedOver says r in m is painted over, with its placeholder drawn in it
-// or not: the box cover draws over r (grown as it grows a word's box) is
-// ink at its edges, where no letter of a placeholder reaches but for a
-// pixel or two, and in most of it.
+// or not: the box cover draws over r (grown above and below as it grows a
+// word's box; beside a word it may be held off, which
+// TestMaskBoxHeldOffTheWordsBeside checks) is ink at its edges, where no
+// letter of a placeholder reaches but for a pixel or two, and in most of
+// it.
 func paintedOver(m image.Image, r image.Rectangle) bool {
-	g := r.Inset(-max(2, int(float64(r.Dy())*pad+0.5))).Intersect(m.Bounds())
+	g := r.Inset(-max(2, int(float64(r.Dy())*pad+0.5)))
+	g.Min.X, g.Max.X = r.Min.X, r.Max.X
+	g = g.Intersect(m.Bounds())
 	edge, inkEdge := 0, 0
 	for y := g.Min.Y; y < g.Max.Y; y++ {
 		for x := g.Min.X; x < g.Max.X; x++ {

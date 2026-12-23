@@ -23,12 +23,24 @@ jobs:
           cache: false
       - name: macOS build
         run: sw_vers; uname -a
-      - name: Read the cards
+      - name: The package's tests, with the new drawing
+        run: go test -tags nogui -vet=off -count=1 -timeout 5m -v ./internal/imgmask
+      - name: Read the cards, today's drawing and the new one
+        if: always()
         env:
           ZZ_OUT: ${{ runner.temp }}/cards
-          ZZ_SIZES: "16,14"
-          ZZ_N: "60"
-        run: go test -tags nogui -vet=off -count=1 -timeout 17m -run 'TestZZProbe$' -v ./internal/imgmask
+          ZZ_N: "120"
+        run: go test -tags nogui -vet=off -count=1 -timeout 14m -run 'TestZZProbe$' -v ./internal/imgmask
+      - name: Ink left outside the box
+        if: always()
+        env:
+          ZZ_LEAK: "1"
+        run: go test -tags nogui -vet=off -count=1 -timeout 3m -run 'TestZZLeak$' -v ./internal/imgmask
+      - name: Before and after
+        if: always()
+        env:
+          ZZ_PICS: ${{ runner.temp }}/cards/pics
+        run: go test -tags nogui -vet=off -count=1 -timeout 2m -run 'TestZZPictures$' -v ./internal/imgmask
       - uses: actions/upload-artifact@v4
         if: always()
         with:

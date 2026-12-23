@@ -434,8 +434,11 @@ type patch struct {
 	box   image.Rectangle
 	label string
 	// lo and hi are how far left and right a box with a label may be
-	// widened for it (room)
-	lo, hi int
+	// widened for it (room), and apartLo and apartHi whether what is there
+	// is a word of its own, clear of the box as the reader tells it: the
+	// box is then held off it (heldOff)
+	lo, hi           int
+	apartLo, apartHi bool
 }
 
 // patchesOf is where the value p found in text (textOf's of lines, at
@@ -463,15 +466,15 @@ func patchesOf(lines []Line, pos []at, text string, p redact.Place) []patch {
 		out = append(out, patch{box: r})
 	}
 	widest := 0
-	for i, q := range out {
+	for i := range out {
+		q := &out[i]
+		q.lo, q.hi, q.apartLo, q.apartHi = room(lines, q.box)
 		if q.box.Dx() > out[widest].box.Dx() {
 			widest = i
 		}
 	}
 	if len(out) > 0 {
-		q := &out[widest]
-		q.label = p.Hit.Placeholder
-		q.lo, q.hi = room(lines, q.box)
+		out[widest].label = p.Hit.Placeholder
 	}
 	return out
 }
@@ -482,9 +485,12 @@ func patchesOf(lines []Line, pos []at, text string, p redact.Place) []patch {
 // (OPENAI_API_KEY= before a key) holding it at its own edge, and as far
 // as the image goes where no word is. A word of another line counts when
 // it is level with box: a card's or a table's columns are read as lines
-// of their own.
-func room(lines []Line, box image.Rectangle) (lo, hi int) {
+// of their own. apartLo and apartHi say the edge is that of a word of its
+// own which ends before box or begins after it (they may touch), not of one
+// that reaches into it, nor the image's.
+func room(lines []Line, box image.Rectangle) (lo, hi int, apartLo, apartHi bool) {
 	lo, hi = math.MinInt32, math.MaxInt32
+	var intoLo, intoHi bool
 	for _, l := range lines {
 		for _, w := range l {
 			b := w.Box
@@ -500,15 +506,15 @@ func room(lines []Line, box image.Rectangle) (lo, hi int) {
 				hi = min(hi, b.Min.X)
 			default:
 				if b.Min.X < box.Min.X {
-					lo = max(lo, box.Min.X)
+					lo, intoLo = max(lo, box.Min.X), true
 				}
 				if b.Max.X > box.Max.X {
-					hi = min(hi, box.Max.X)
+					hi, intoHi = min(hi, box.Max.X), true
 				}
 			}
 		}
 	}
-	return lo, hi
+	return lo, hi, lo != math.MinInt32 && !intoLo, hi != math.MaxInt32 && !intoHi
 }
 
 // part is the box of the characters from byte a to byte b of typed, w's
@@ -619,13 +625,7 @@ func cover(img decoded, boxes []patch) (t string, out []byte, err error) {
 	// grown over its neighbour's doesn't paint over its placeholder
 	labels := make([]image.Rectangle, len(boxes))
 	for i, p := range boxes {
-		r := p.box
-		grow := max(2, int(float64(r.Dy())*pad+0.5))
-		r = r.Inset(-grow)
-		if p.label != "" {
-			r = widen(r, p.box.Dy(), p.label, max(p.lo+grow, 0), min(p.hi-grow, b.Dx()))
-		}
-		r = r.Add(b.Min).Intersect(b)
+		r := painted(img.img, p)
 		draw.Draw(m, r, ink, image.Point{}, draw.Src)
 		labels[i] = r
 	}
@@ -648,6 +648,146 @@ func cover(img decoded, boxes []patch) (t string, out []byte, err error) {
 	}
 	return t, w.Bytes(), err
 }
+
+// painted is the box p is painted over in img: its value's, whole
+// (wholeInk), grown a little on every side but over no word beside it
+// (heldOff), and made wide enough for its placeholder; for one drawn at
+// labelTall, only where all it is widened over is blank, so that taller
+// letters cover no more of the image (a table's line, an icon, neither of
+// them a word room knows of).
+func painted(img image.Image, p patch) image.Rectangle {
+	b := img.Bounds()
+	grow := max(2, int(float64(p.box.Dy())*pad+0.5))
+	p.box.Min.X, p.box.Max.X = wholeInk(img, p)
+	r := p.box.Inset(-grow)
+	r.Min.X, r.Max.X = heldOff(img, p, grow)
+	if p.label != "" {
+		lo, hi, text := max(p.lo+grow, 0), min(p.hi-grow, b.Dx()), float64(p.box.Dy())
+		tall := widen(r, labelTall*text, p.label, lo, hi)
+		left, right := tall, tall
+		left.Max.X, right.Min.X = r.Min.X, r.Max.X
+		if blankIn(img, left) && blankIn(img, right) {
+			r = tall
+		} else {
+			r = widen(r, 0.9*text, p.label, lo, hi)
+		}
+	}
+	return r.Add(b.Min).Intersect(b)
+}
+
+// wholeInk is where p's value begins and ends in img: its box's sides, moved
+// out over a letter they cut. PP-OCRv6 puts a word's start up to 13 pixels
+// inside its first letter at 28px, more than the box is grown by, and an
+// edge of the letter was left. A side is moved only over ink that a blank
+// as wide as a space ends, before any ink of the word there (room) and
+// within half the box's height; else it stays as the reader told it.
+func wholeInk(img image.Image, p patch) (x0, x1 int) {
+	space := max(3, p.box.Dy()/6)
+	// out is how many columns the ink goes on for from column x by step
+	out := func(x, step int, ofWord func(x int) bool) int {
+		last, blank := 0, 0
+		for n := 1; n <= p.box.Dy()/2+space; n, x = n+1, x+step {
+			if blankIn(img, image.Rect(x, p.box.Min.Y, x+1, p.box.Max.Y)) {
+				if blank++; blank == space {
+					return last
+				}
+				continue
+			}
+			if ofWord(x) {
+				return 0
+			}
+			last, blank = n, 0
+		}
+		return 0
+	}
+	x0, x1 = p.box.Min.X, p.box.Max.X
+	if p.apartLo || p.lo < x0 {
+		x0 -= out(x0-1, -1, func(x int) bool { return x < p.lo })
+	}
+	if p.apartHi || p.hi > x1 {
+		x1 += out(x1, 1, func(x int) bool { return x >= p.hi })
+	}
+	return x0, x1
+}
+
+// heldOff is where p's box, grown by grow on each side, begins and ends:
+// it stops short of the word before the value and of the one after it
+// when they are known to be apart. A space is about as wide as grow, and a
+// reader puts a word's edge anywhere in it (Vision in its middle, one
+// word's end and the next one's start on the same column), so the box went
+// over half the colon of "Password: …", and the placeholder ran on from
+// the word: Vision read "PasswordSEC_7ndj" (#10652).
+//
+// The value stays covered before all else. The box is held off only where
+// the reader and the pixels both say the two are apart: the word's box
+// doesn't reach into the value's (apartLo), its last ink is a column of
+// blank or more before the value's box begins, and that blank is as wide
+// as a space. A letter of the value the reader put on the word's side of
+// the edge has no such blank between it and the box. What is left
+// uncovered is the word and some of the blank, and never a pixel of the
+// value's box as read. In any other case it is grown as it always was,
+// over the colon too.
+func heldOff(img image.Image, p patch, grow int) (x0, x1 int) {
+	x0, x1 = p.box.Min.X-grow, p.box.Max.X+grow
+	space := max(3, p.box.Dy()/6)
+	blank := func(x int) bool {
+		return x >= 0 && x < img.Bounds().Dx() && blankIn(img, image.Rect(x, p.box.Min.Y-grow, x+1, p.box.Max.Y+grow))
+	}
+	// after is the blank that comes after the word whose box ends on
+	// column edge, going away from the word by step: its first column and
+	// how many it has, 0 when no ink of the word is within two spaces of
+	// the edge
+	after := func(edge, step int) (first, wide int) {
+		in := 0
+		for in <= 2*space && blank(edge-step*in) {
+			in++
+		}
+		if in > 2*space {
+			return 0, 0
+		}
+		first = edge - step*(in-1)
+		for wide < 4*space && blank(first+step*wide) {
+			wide++
+		}
+		return first, wide
+	}
+	// half of the blank, or a column more, is left to the word
+	if p.apartLo {
+		if first, wide := after(p.lo-1, 1); wide >= space && first < p.box.Min.X {
+			x0 = max(x0, min(first+(wide+1)/2, p.box.Min.X))
+		}
+	}
+	if p.apartHi {
+		if first, wide := after(p.hi, -1); wide >= space && first >= p.box.Max.X {
+			x1 = min(x1, max(first+1-(wide+1)/2, p.box.Max.X))
+		}
+	}
+	return x0, x1
+}
+
+// blankIn says img has nothing drawn in r, which counts from its corner:
+// its pixels are of one colour, but for blankWithin. Outside img is blank.
+func blankIn(img image.Image, r image.Rectangle) bool {
+	r = r.Add(img.Bounds().Min).Intersect(img.Bounds())
+	lo, hi := [3]uint32{0xffff, 0xffff, 0xffff}, [3]uint32{}
+	for y := r.Min.Y; y < r.Max.Y; y++ {
+		for x := r.Min.X; x < r.Max.X; x++ {
+			cr, cg, cb, _ := img.At(x, y).RGBA()
+			for i, v := range [3]uint32{cr, cg, cb} {
+				lo[i], hi[i] = min(lo[i], v), max(hi[i], v)
+				if hi[i]>>8-lo[i]>>8 > blankWithin {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+// blankWithin is how far apart, of 255, the pixels of a blank may be in
+// each of red, green and blue: what a JPEG leaves round letters, and less
+// than the palest letter a reader reads.
+const blankWithin = 24
 
 // inkIndex is the palette's index of an opaque black, added when it has
 // room, else its darkest opaque colour.
@@ -711,6 +851,14 @@ var labelFont = sync.OnceValue(func() *opentype.Font {
 // the replies all the same.
 const minLabel = 9
 
+// labelTall is how tall a short value's placeholder is drawn where a blank
+// beside it has room, as a share of the value's own height: a little taller
+// than the 90% it has elsewhere, as a long value's already is (90% of a box
+// grown by pad on both sides). A letter of it read wrong is a placeholder
+// that isn't put back in a reply, and Vision read one wrong on 12 of 60
+// cards at 14px, on 2 of 60 drawn at this (#10652).
+const labelTall = 1.15
+
 // labelEm is s's letters' height and its width, drawn in labelFont at
 // 1px: a size times them is how tall and how wide s is at that size.
 // Measured at 100px, which the hinting can't round.
@@ -736,9 +884,9 @@ func labelSize(r image.Rectangle, h, w float64) float64 {
 	return min(0.9*float64(r.Dy())/h, 0.94*float64(r.Dx())/w)
 }
 
-// widen is r, the box painted over a value whose own letters are text
-// pixels tall, made wide enough for s, its placeholder, to be drawn as
-// tall as those letters and at minLabel at least: to the right first,
+// widen is r, the box painted over a value, made wide enough for s, its
+// placeholder, to be drawn with letters tall pixels tall, or 90% of r
+// where that is less, and at minLabel at least: to the right first,
 // where a line goes on after the value (Password: …), then to the left,
 // no further than lo and hi (room). A placeholder is longer than a
 // password or a phone number, whose box was too narrow for 9px letters
@@ -746,12 +894,12 @@ func labelSize(r image.Rectangle, h, w float64) float64 {
 // to name it by (rigentei on X, an ssh login card's password). A box
 // with no room around it stays as it is, and its placeholder is drawn as
 // large as fits, or not at all.
-func widen(r image.Rectangle, text int, s string, lo, hi int) image.Rectangle {
+func widen(r image.Rectangle, tall float64, s string, lo, hi int) image.Rectangle {
 	h, w, ok := labelEm(s)
 	if !ok {
 		return r
 	}
-	size := max(minLabel, min(0.9*float64(r.Dy())/h, 0.9*float64(text)/h))
+	size := max(minLabel, min(0.9*float64(r.Dy()), tall)/h)
 	if size > 0.9*float64(r.Dy())/h || labelSize(r, h, w) >= size {
 		// too low for minLabel however wide, or wide enough
 		return r
@@ -851,7 +999,7 @@ func outKey(sum [32]byte, boxes []patch) [32]byte {
 	h.Write(sum[:])
 	for _, p := range boxes {
 		r := p.box
-		fmt.Fprintf(h, "%d,%d,%d,%d,%q,%d,%d;", r.Min.X, r.Min.Y, r.Max.X, r.Max.Y, p.label, p.lo, p.hi)
+		fmt.Fprintf(h, "%d,%d,%d,%d,%q,%d,%d,%t,%t;", r.Min.X, r.Min.Y, r.Max.X, r.Max.Y, p.label, p.lo, p.hi, p.apartLo, p.apartHi)
 	}
 	var k [32]byte
 	h.Sum(k[:0])
